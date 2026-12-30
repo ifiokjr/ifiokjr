@@ -1,10 +1,211 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Api, directCommits, pullRequests } from "./github.ts";
+import {
+  type Api,
+  createGithubApi,
+  directCommits,
+  type GhResponse,
+  parseGhResponse,
+  pullRequests,
+} from "./github.ts";
 
 const start = new Date("2024-02-01T00:00:00Z");
 const end = new Date("2024-03-01T00:00:00Z");
 const repository = { full_name: "ifiokjr/example", private: false };
+
+function response(
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): GhResponse {
+  return {
+    status,
+    headers: new Map(Object.entries(headers)),
+    body: typeof body === "string" ? body : (JSON.stringify(body) ?? ""),
+  };
+}
+
+test("gh responses parse status, headers and body from the included headers", () => {
+  const parsed = parseGhResponse(
+    'HTTP/2.0 403 Forbidden\r\nRetry-After: 7\r\nX-RateLimit-Remaining: 18\r\n\r\n{"message":"rate limit"}',
+  );
+
+  assert.equal(parsed.status, 403);
+  assert.equal(parsed.headers.get("retry-after"), "7");
+  assert.equal(parsed.headers.get("x-ratelimit-remaining"), "18");
+  assert.equal(parsed.body, '{"message":"rate limit"}');
+  assert.throws(() => parseGhResponse("not an HTTP response"), /HTTP headers/);
+});
+
+test("commit search requests are paced while other API calls are immediate", async () => {
+  const sleeps: number[] = [];
+  let current = 1_700_000_000_000;
+  const api = createGithubApi({
+    request: async () => response(200, { ok: true }),
+    sleep: async (milliseconds) => {
+      sleeps.push(milliseconds);
+      current += milliseconds;
+    },
+    now: () => current,
+  });
+
+  await api(["graphql", "-f", "query=query { viewer { login } }"]);
+  await api(["search/commits", "page=1"]);
+  await api(["search/commits", "page=2"]);
+  await api(["graphql", "-f", "query=query { viewer { login } }"]);
+
+  assert.deepEqual(sleeps, [15_000]);
+});
+
+test("secondary rate limits retry after one minute and succeed", async () => {
+  const sleeps: number[] = [];
+  let calls = 0;
+  const api = createGithubApi({
+    request: async () => {
+      calls += 1;
+
+      return calls === 1
+        ? response(
+            403,
+            { message: "You have exceeded a secondary rate limit." },
+            { "x-ratelimit-remaining": "18" },
+          )
+        : response(200, { ok: true });
+    },
+    sleep: async (milliseconds) => {
+      sleeps.push(milliseconds);
+    },
+    now: () => 1_700_000_000_000,
+  });
+
+  assert.deepEqual(await api(["graphql", "query=query {}"]), { ok: true });
+  assert.equal(calls, 2);
+  assert.deepEqual(sleeps, [60_000]);
+});
+
+test("rate limit retries honor Retry-After and primary reset headers", async () => {
+  let calls = 0;
+  const sleeps: number[] = [];
+  const retryAfter = createGithubApi({
+    request: async () => {
+      calls += 1;
+
+      return calls === 1
+        ? response(429, {}, { "retry-after": "7" })
+        : response(200, { ok: true });
+    },
+    sleep: async (milliseconds) => {
+      sleeps.push(milliseconds);
+    },
+    now: () => 1_700_000_000_000,
+  });
+
+  await retryAfter(["graphql", "query=query {}"]);
+  assert.deepEqual(sleeps, [8_000]);
+
+  calls = 0;
+  sleeps.length = 0;
+  const reset = createGithubApi({
+    request: async () => {
+      calls += 1;
+
+      return calls === 1
+        ? response(
+            403,
+            { message: "API rate limit exceeded" },
+            {
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": "1700000030",
+            },
+          )
+        : response(200, { ok: true });
+    },
+    sleep: async (milliseconds) => {
+      sleeps.push(milliseconds);
+    },
+    now: () => 1_700_000_000_000,
+  });
+
+  await reset(["graphql", "query=query {}"]);
+  assert.deepEqual(sleeps, [31_000]);
+});
+
+test("repeated secondary limits back off exponentially and omit response details", async () => {
+  const sleeps: number[] = [];
+  let calls = 0;
+  const api = createGithubApi({
+    request: async () => {
+      calls += 1;
+
+      return response(
+        403,
+        { message: "secondary rate limit for secret-owner/private" },
+        { "x-ratelimit-remaining": "18" },
+      );
+    },
+    sleep: async (milliseconds) => {
+      sleeps.push(milliseconds);
+    },
+    now: () => 1_700_000_000_000,
+  });
+
+  await assert.rejects(
+    api([
+      "graphql",
+      'query=query { repository(owner:"secret-owner", name:"private") { id } }',
+    ]),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /HTTP 403/);
+      assert.match(error.message, /4 attempts/);
+      assert.doesNotMatch(error.message, /secret-owner|private/);
+      return true;
+    },
+  );
+  assert.equal(calls, 4);
+  assert.deepEqual(sleeps, [60_000, 120_000, 240_000]);
+});
+
+test("non-rate-limit HTTP errors fail immediately", async () => {
+  let calls = 0;
+  const sleeps: number[] = [];
+  const api = createGithubApi({
+    request: async () => {
+      calls += 1;
+      return response(404, { message: "Not Found" });
+    },
+    sleep: async (milliseconds) => {
+      sleeps.push(milliseconds);
+    },
+    now: () => 1_700_000_000_000,
+  });
+
+  await assert.rejects(api(["graphql", "query=query {}"]), /HTTP 404/);
+  assert.equal(calls, 1);
+  assert.deepEqual(sleeps, []);
+});
+
+test("rate limits that need too long are rejected before waiting", async () => {
+  const sleeps: number[] = [];
+  const api = createGithubApi({
+    request: async () =>
+      response(
+        403,
+        { message: "API rate limit exceeded" },
+        {
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(1_700_000_000 + 20 * 60),
+        },
+      ),
+    sleep: async (milliseconds) => {
+      sleeps.push(milliseconds);
+    },
+    now: () => 1_700_000_000_000,
+  });
+
+  await assert.rejects(api(["graphql", "query=query {}"]), /retry limit/);
+  assert.deepEqual(sleeps, []);
+});
 
 test("date queries use one bounded qualifier, avoiding GitHub's repeated-qualifier OR semantics", async () => {
   await pullRequests(
