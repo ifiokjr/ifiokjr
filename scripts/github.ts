@@ -10,6 +10,11 @@ import {
 } from "./activity.ts";
 
 const execute = promisify(execFile);
+const searchDelayMs = 15_000;
+const retryBaseDelayMs = 60_000;
+const retryBufferMs = 1_000;
+const maxAttempts = 4;
+const maxRetryDelayMs = 15 * 60_000;
 const dateSchema = z.iso
   .datetime({ offset: true })
   .transform((value) => new Date(value));
@@ -59,42 +64,227 @@ const associationsSchema = z.object({
 });
 const failureSchema = z.object({
   code: z.union([z.string(), z.number()]).optional(),
-  stderr: z.string().optional(),
+  stdout: z.string().optional(),
 });
 
 export type Api = (args: string[]) => Promise<unknown>;
+export type GhResponse = {
+  status: number;
+  headers: ReadonlyMap<string, string>;
+  body: string;
+};
+export type GithubApiOptions = {
+  request: (args: string[]) => Promise<GhResponse>;
+  sleep: (milliseconds: number) => Promise<void>;
+  now: () => number;
+};
+
+/** Parses `gh api --include` output into status, lower-cased headers, and body. */
+export function parseGhResponse(stdout: string): GhResponse {
+  const separator = /\r?\n\r?\n/.exec(stdout);
+
+  if (!stdout.startsWith("HTTP/") || !separator) {
+    throw new Error("GitHub CLI response did not include HTTP headers.");
+  }
+
+  const head = stdout.slice(0, separator.index);
+  const [statusLine = "", ...headerLines] = head.split(/\r?\n/);
+  const status = Number(statusLine.match(/^HTTP\/[\d.]+\s+(\d{3})/)?.[1]);
+
+  if (!Number.isInteger(status) || status < 100) {
+    throw new Error("GitHub CLI response contained an invalid HTTP status.");
+  }
+
+  const headers = new Map<string, string>();
+
+  for (const line of headerLines) {
+    const colon = line.indexOf(":");
+
+    if (colon === -1) {
+      continue;
+    }
+
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+
+    if (name) {
+      headers.set(name, value);
+    }
+  }
+
+  return {
+    status,
+    headers,
+    body: stdout.slice(separator.index + separator[0].length),
+  };
+}
+
+async function executeGhApi(args: string[]): Promise<GhResponse> {
+  let stdout: string;
+
+  try {
+    ({ stdout } = await execute("gh", ["api", "--include", ...args], {
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 60_000,
+    }));
+  } catch (error: unknown) {
+    // CLI errors can embed queries containing private repository names.
+    const failure = failureSchema.safeParse(error);
+    const failedStdout = failure.success ? failure.data.stdout : undefined;
+
+    if (failedStdout?.startsWith("HTTP/")) {
+      return parseGhResponse(failedStdout);
+    }
+
+    const code = failure.success ? failure.data.code : undefined;
+
+    throw new Error(
+      `GitHub CLI request failed${code !== undefined ? `, exit ${code}` : ""}. Check authentication and network access.`,
+    );
+  }
+
+  return parseGhResponse(stdout);
+}
+
+function errorMessage(body: string): string {
+  try {
+    const parsed: unknown = JSON.parse(body);
+
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "message" in parsed &&
+      typeof parsed.message === "string"
+    ) {
+      return parsed.message;
+    }
+  } catch {
+    // Non-JSON error bodies carry no structured message to inspect.
+  }
+
+  return "";
+}
+
+function retryAfterDelay(
+  value: string | undefined,
+  now: number,
+): number | undefined {
+  if (value === undefined || value.trim() === "") {
+    return undefined;
+  }
+
+  const seconds = Number(value);
+
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.ceil(seconds * 1_000);
+  }
+
+  const date = Date.parse(value);
+
+  return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+}
+
+function isRateLimited(response: GhResponse): boolean {
+  if (response.status === 429) {
+    return true;
+  }
+
+  if (response.status !== 403) {
+    return false;
+  }
+
+  return (
+    response.headers.get("retry-after") !== undefined ||
+    response.headers.get("x-ratelimit-remaining") === "0" ||
+    /rate limit/i.test(errorMessage(response.body))
+  );
+}
+
+function retryDelay(response: GhResponse, retry: number, now: number): number {
+  const waits: number[] = [];
+  const retryAfter = retryAfterDelay(response.headers.get("retry-after"), now);
+
+  if (retryAfter !== undefined) {
+    waits.push(retryAfter + retryBufferMs);
+  }
+
+  if (response.headers.get("x-ratelimit-remaining") === "0") {
+    const reset = Number(response.headers.get("x-ratelimit-reset"));
+
+    if (Number.isFinite(reset) && reset > 0) {
+      waits.push(Math.max(0, reset * 1_000 - now) + retryBufferMs);
+    }
+  }
+
+  return waits.length > 0 ? Math.max(...waits) : retryBaseDelayMs * 2 ** retry;
+}
+
+/** Retries rate limits, respects reset headers, and paces expensive commit searches. */
+export function createGithubApi({
+  request,
+  sleep,
+  now,
+}: GithubApiOptions): Api {
+  let lastSearch: number | undefined;
+
+  return async (args) => {
+    const isSearch = args[0]?.startsWith("search/") ?? false;
+
+    for (let attempt = 1; ; attempt += 1) {
+      if (isSearch) {
+        if (lastSearch !== undefined) {
+          const remaining = searchDelayMs - (now() - lastSearch);
+
+          if (remaining > 0) {
+            await sleep(remaining);
+          }
+        }
+
+        lastSearch = now();
+      }
+
+      const response = await request(args);
+
+      if (response.status >= 200 && response.status < 300) {
+        try {
+          return JSON.parse(response.body);
+        } catch {
+          throw new Error("GitHub API returned invalid JSON.");
+        }
+      }
+
+      if (!isRateLimited(response)) {
+        throw new Error(
+          `GitHub API request failed with HTTP ${response.status}. Check authentication and permissions.`,
+        );
+      }
+
+      if (attempt >= maxAttempts) {
+        throw new Error(
+          `GitHub API request failed with HTTP ${response.status} after ${maxAttempts} attempts: rate limit did not clear.`,
+        );
+      }
+
+      const delay = retryDelay(response, attempt - 1, now());
+
+      if (delay > maxRetryDelayMs) {
+        throw new Error(
+          `GitHub API rate limit requires waiting ${Math.ceil(delay / 60_000)} minutes, beyond the ${maxRetryDelayMs / 60_000}-minute retry limit.`,
+        );
+      }
+
+      await sleep(delay);
+    }
+  };
+}
 
 /** Uses the existing CLI authentication; errors deliberately omit private API payloads. */
 export function githubApi(): Api {
-  let lastSearch = 0;
-
-  return async (args) => {
-    if (args[0]?.startsWith("search/")) {
-      await setTimeout(Math.max(0, 3_100 - (Date.now() - lastSearch)));
-      lastSearch = Date.now();
-    }
-
-    try {
-      const { stdout } = await execute("gh", ["api", ...args], {
-        maxBuffer: 16 * 1024 * 1024,
-        timeout: 60_000,
-      });
-      const value: unknown = JSON.parse(stdout);
-
-      return value;
-    } catch (error: unknown) {
-      // CLI errors can embed queries containing private repository names.
-      const failure = failureSchema.safeParse(error);
-      const status = failure.success
-        ? failure.data.stderr?.match(/HTTP (\d{3})/)?.[1]
-        : undefined;
-      const code = failure.success ? failure.data.code : undefined;
-
-      throw new Error(
-        `GitHub API request failed${status ? ` with HTTP ${status}` : ""}${code !== undefined ? `, exit ${code}` : ""}. Check authentication, permissions and rate limits.`,
-      );
-    }
-  };
+  return createGithubApi({
+    request: executeGhApi,
+    sleep: (milliseconds) => setTimeout(milliseconds),
+    now: Date.now,
+  });
 }
 
 /** Uses half-open, second-resolution windows so partitions neither overlap nor leave gaps. */
