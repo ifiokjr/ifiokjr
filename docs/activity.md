@@ -10,7 +10,7 @@ The repository chart shows shares over the last 90 days. The five largest public
 
 ## Automatic refresh
 
-The Profile activity workflow refreshes the SVGs at minute 17 of each hour, on changes to `main`, and on manual runs. It deploys generated files through GitHub Pages without adding generated commits or changing the README on every refresh. GitHub's image cache and search indexing can delay visible updates.
+The Profile activity workflow refreshes the SVGs at minute 17 of each hour and on manual runs. It deploys generated files through GitHub Pages without adding generated commits or changing the README on every refresh. Pushes to `main` and pull requests run the checks without publishing, so a scheduled run cannot cancel a pending publish and leave a `main` commit with a failed check. The next scheduled run picks up changes from `main`. GitHub's image cache and search indexing can delay visible updates.
 
 The collector spaces commit-search pages 15 seconds apart to stay below GitHub's secondary rate limit on `search/commits`. Rate-limited responses (HTTP 403 or 429) retry after `Retry-After`, after the primary limit's `x-ratelimit-reset`, or with exponential backoff starting at one minute, for up to three retries. A required wait longer than 15 minutes fails the job instead of retrying indefinitely. The publish job allows 90 minutes for collection and retries.
 
